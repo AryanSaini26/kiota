@@ -1,0 +1,60 @@
+name: Verify TypeScript line endings
+on:
+  push:
+    branches: [verify/ts-line-endings]
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      KIOTA_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+      - name: Check writers and generate the same client twice
+        shell: python
+        run: |
+          import json, os, subprocess, sys, tempfile, hashlib
+          from pathlib import Path
+          def run(*args):
+              subprocess.run(args, check=True)
+          work = Path(tempfile.mkdtemp())
+          spec = work / "openapi.json"
+          spec.write_text('{"openapi":"3.0.3","info":{"title":"Pets","version":"1.0"},"paths":{"/pets":{"get":{"operationId":"listPets","responses":{"200":{"description":"OK","content":{"application/json":{"schema":{"type":"array","items":{"$ref":"#/components/schemas/Pet"}}}}}}}}},"components":{"schemas":{"Pet":{"type":"object","properties":{"name":{"type":"string"}}}}}}')
+          json.loads(spec.read_text())
+          writer = "src/Kiota.Builder/Writers/TypeScript/TypeScriptWriter.cs"
+          test = ["dotnet","test","--project","tests/Kiota.Builder.Tests/Kiota.Builder.Tests.csproj","-c","Release","--filter-class"]
+          subprocess.run(["git","grep","-n","Environment.NewLine","--","src/Kiota.Builder/Writers/TypeScript"])
+          def generate(label):
+              out = work / label
+              run("dotnet","run","--project","src/kiota/kiota.csproj","-f","net10.0","-c","Release","--","generate","-l","TypeScript","-d",str(spec),"-o",str(out),"-c","ApiClient")
+              data = {f.relative_to(out).as_posix(): f.read_bytes() for f in sorted(out.rglob("*.ts"))}
+              assert data
+              for path, content in data.items():
+                  print(label, path, "CRLF", content.count(b"\r\n"), "total LF",content.count(b"\n"), hashlib.sha256(content).hexdigest(),flush=True)
+              return data
+          run("git","checkout","7e548253e69b1dd2a959a988c417ddc1d1fe9332","--",writer)
+          before = generate("before")
+          result = subprocess.run(test + ["Kiota.Builder.Tests.Writers.TypeScript.TypeScriptWriterTests"],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+          print(result.stdout[-3000:],flush=True)
+          run("git","checkout","HEAD","--",writer)
+          after = generate("after")
+          run(*test,"Kiota.Builder.Tests.Writers.TypeScript.*")
+          assert {k:v.replace(b"\r\n",b"\n") for k,v in before.items()} == after
+          assert all(b"\r" not in v for v in after.values())
+          if os.name == "nt":
+              assert result.returncode and "WritesLfLineEndings" in result.stdout and before != after
+          else:
+              assert result.returncode == 0 and before == after
